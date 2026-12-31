@@ -12,6 +12,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  formatBytesShort,
   formatDurationShort,
   normalizeDirPath,
   serviceLogsRpc,
@@ -519,6 +520,9 @@ export function PreviewPopoverBody({
 
     const metaParts: string[] = [];
     if (svc.ageMs > 0) metaParts.push(formatDurationShort(svc.ageMs));
+    if (settings.showMemoryUsage && svc.memBytes > 0) {
+      metaParts.push(formatBytesShort(svc.memBytes));
+    }
     if (svc.restarts > 0) metaParts.push(t("popover.restarts", { count: svc.restarts }));
     if (svc.hasReadyProbe && svc.running && !svc.ready) metaParts.push("probe…");
     if (failed) metaParts.push(svc.status);
@@ -582,6 +586,9 @@ export function PreviewPopoverBody({
   }
   if (preview?.portOffset !== null && preview?.portOffset !== undefined) {
     metaParts.push(t("popover.offsetMeta", { offset: String(preview.portOffset) }));
+  }
+  if (settings.showMemoryUsage && preview && preview.summary.totalMemBytes > 0) {
+    metaParts.push(formatBytesShort(preview.summary.totalMemBytes));
   }
 
   return (

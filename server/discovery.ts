@@ -1,7 +1,11 @@
+import { execFile } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+
+const execFileAsync = promisify(execFile);
 import {
   isValidHttpUrl,
   normalizeDirPath,
@@ -21,11 +25,84 @@ const DEFAULT_HTTP_TIMEOUT_MS = 2000;
 const PROCESS_COMPOSE_TIMEOUT_MS = 400;
 const CACHE_TTL_MS = 2000;
 
+export interface ProcessTreeRssMap {
+  rssByPid: Map<number, number>;
+  childrenByPpid: Map<number, number[]>;
+}
+
+export function parsePsTreeOutput(stdout: string): ProcessTreeRssMap {
+  const rssByPid = new Map<number, number>();
+  const childrenByPpid = new Map<number, number[]>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    const rssKb = Number(parts[2]);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isFinite(rssKb)) {
+      continue;
+    }
+    rssByPid.set(pid, Math.max(0, rssKb) * 1024);
+    let list = childrenByPpid.get(ppid);
+    if (!list) {
+      list = [];
+      childrenByPpid.set(ppid, list);
+    }
+    list.push(pid);
+  }
+  return { rssByPid, childrenByPpid };
+}
+
+export function sumProcessTreeRssBytes(
+  rootPid: number,
+  treeMap: ProcessTreeRssMap | null,
+  fallbackBytes: number,
+): number {
+  if (!treeMap || !Number.isInteger(rootPid) || rootPid <= 0) {
+    return fallbackBytes;
+  }
+  if (!treeMap.rssByPid.has(rootPid)) {
+    return fallbackBytes;
+  }
+  let total = 0;
+  const visited = new Set<number>();
+  const stack: number[] = [rootPid];
+  while (stack.length > 0) {
+    const pid = stack.pop()!;
+    if (visited.has(pid)) continue;
+    visited.add(pid);
+    total += treeMap.rssByPid.get(pid) ?? 0;
+    const children = treeMap.childrenByPpid.get(pid);
+    if (children) {
+      for (const child of children) {
+        if (!visited.has(child)) stack.push(child);
+      }
+    }
+  }
+  return total > 0 ? total : fallbackBytes;
+}
+
+async function defaultReadProcessTreeRss(): Promise<ProcessTreeRssMap | null> {
+  if (process.platform === "win32") return null;
+  try {
+    const { stdout } = await execFileAsync("ps", ["-eo", "pid=,ppid=,rss="], {
+      timeout: 1000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return parsePsTreeOutput(stdout);
+  } catch {
+    return null;
+  }
+}
+
 export interface DiscoveryDeps {
   fetchImpl?: typeof fetch;
   probeTcp?: (url: string, timeoutMs?: number) => Promise<boolean>;
   readTextFile?: (filePath: string) => Promise<string>;
   fileExists?: (filePath: string) => Promise<boolean>;
+  readProcessTreeRss?: () => Promise<ProcessTreeRssMap | null>;
   now?: () => number;
 }
 
@@ -151,6 +228,7 @@ async function fetchWithTimeout(
 export async function fetchProcessComposeServices(
   port: number | null,
   fetchImpl: typeof fetch = fetch,
+  treeMap: ProcessTreeRssMap | null = null,
 ): Promise<PreviewService[] | null> {
   if (!port || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
   try {
@@ -167,6 +245,9 @@ export async function fetchProcessComposeServices(
       const p = raw as Record<string, unknown>;
       const hasReadyProbe = Boolean(p.has_ready_probe);
       const running = Boolean(p.is_running);
+      const rawMem = typeof p.mem === "number" && p.mem > 0 ? p.mem : 0;
+      const pid = Number.isInteger(p.pid) ? Number(p.pid) : 0;
+      const memBytes = running ? sumProcessTreeRssBytes(pid, treeMap, rawMem) : 0;
       return {
         name: String(p.name ?? ""),
         namespace: String(p.namespace ?? "default"),
@@ -176,7 +257,7 @@ export async function fetchProcessComposeServices(
         restarts: Number.isFinite(Number(p.restarts)) ? Number(p.restarts) : 0,
         exitCode: Number.isInteger(p.exit_code) ? Number(p.exit_code) : null,
         ageMs: typeof p.age === "number" && p.age > 0 ? Math.round(p.age / 1_000_000) : 0,
-        memBytes: typeof p.mem === "number" && p.mem > 0 ? p.mem : 0,
+        memBytes,
         running,
       };
     });
@@ -320,6 +401,11 @@ function normalizeRouterPreview(raw: RawRouterPreview): PreviewItem | null {
   const supervisorUp =
     typeof raw.supervisorUp === "boolean" ? raw.supervisorUp : services.length > 0;
 
+  const totalMemBytes =
+    summaryRaw && Number.isFinite(Number(summaryRaw.totalMemBytes))
+      ? Number(summaryRaw.totalMemBytes)
+      : activeServices.reduce((sum, s) => sum + (s.memBytes > 0 ? s.memBytes : 0), 0);
+
   return {
     id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : slug,
     slug,
@@ -341,6 +427,7 @@ function normalizeRouterPreview(raw: RawRouterPreview): PreviewItem | null {
       runningServices,
       totalActiveServices,
       failedServices,
+      totalMemBytes,
       webUp,
       apiUp,
     },
@@ -454,10 +541,12 @@ export async function discoverLocalStack(
   workspaceDir: string,
   settings: DevPreviewsSettingsValues,
   deps: DiscoveryDeps = {},
+  treeMap?: ProcessTreeRssMap | null,
 ): Promise<PreviewItem | null> {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const probeTcp = deps.probeTcp ?? defaultProbeTcp;
   const readTextFile = deps.readTextFile ?? defaultReadTextFile;
+  const readTree = deps.readProcessTreeRss ?? defaultReadProcessTreeRss;
 
   const normalizedDir = normalizeDirPath(workspaceDir);
   if (!normalizedDir) return null;
@@ -503,9 +592,16 @@ export async function discoverLocalStack(
     ? Number(stack.processComposePort)
     : null;
 
+  const resolvedTreeMap =
+    treeMap !== undefined
+      ? treeMap
+      : processComposePort !== null
+        ? await readTree()
+        : null;
+
   const [linkProbes, services] = await Promise.all([
     Promise.all(httpCandidates.map((c) => probeTcp(c.url))),
-    fetchProcessComposeServices(processComposePort, fetchImpl),
+    fetchProcessComposeServices(processComposePort, fetchImpl, resolvedTreeMap),
   ]);
 
   const links: PreviewLink[] = httpCandidates.map((c, idx) => ({
@@ -530,6 +626,10 @@ export async function discoverLocalStack(
   const portOffset = Number.isInteger(stack.portOffset) ? Number(stack.portOffset) : null;
   const slug = slugifyLabel(branch || path.basename(normalizedDir), `wt-${portOffset ?? 0}`);
 
+  const totalMemBytes = (services ?? [])
+    .filter((s) => s.status !== "Disabled")
+    .reduce((sum, s) => sum + (s.memBytes > 0 ? s.memBytes : 0), 0);
+
   return {
     id: slug,
     slug,
@@ -549,6 +649,7 @@ export async function discoverLocalStack(
       runningServices: computed.runningServices,
       totalActiveServices: computed.totalActiveServices,
       failedServices: computed.failedServices,
+      totalMemBytes,
       webUp: Boolean(webLink?.up),
       apiUp: Boolean(apiLink?.up),
     },
@@ -691,8 +792,17 @@ export class PreviewDiscoveryService {
 
     if (settings.localFallbackEnabled) {
       const missingWorkspaces = workspaces.filter((ws) => !byPath.has(ws.directory));
+      const routerMissingServices = Array.from(byPath.values()).filter(
+        (item) => item.source === "router" && item.services.length === 0 && item.processComposePort === null,
+      );
+      const needsTree = missingWorkspaces.length > 0 || routerMissingServices.length > 0;
+      const readTree = this.deps.readProcessTreeRss ?? defaultReadProcessTreeRss;
+      const sharedTreeMap = needsTree ? await readTree() : null;
+
       const localResults = await Promise.all(
-        missingWorkspaces.map((ws) => discoverLocalStack(ws.directory, settings, this.deps)),
+        missingWorkspaces.map((ws) =>
+          discoverLocalStack(ws.directory, settings, this.deps, sharedTreeMap),
+        ),
       );
       for (const local of localResults) {
         if (local) {
@@ -701,12 +811,9 @@ export class PreviewDiscoveryService {
       }
 
       // Enrich router items that lack processCompose services with local stack info if available
-      const routerMissingServices = Array.from(byPath.values()).filter(
-        (item) => item.source === "router" && item.services.length === 0 && item.processComposePort === null,
-      );
       await Promise.all(
         routerMissingServices.map(async (item) => {
-          const local = await discoverLocalStack(item.path, settings, this.deps);
+          const local = await discoverLocalStack(item.path, settings, this.deps, sharedTreeMap);
           if (!local) return;
           if (local.processComposePort !== null) {
             item.processComposePort = local.processComposePort;
@@ -717,6 +824,7 @@ export class PreviewDiscoveryService {
               item.summary.runningServices = local.summary.runningServices;
               item.summary.totalActiveServices = local.summary.totalActiveServices;
               item.summary.failedServices = local.summary.failedServices;
+              item.summary.totalMemBytes = local.summary.totalMemBytes;
             }
           }
         }),
@@ -762,6 +870,7 @@ export class PreviewDiscoveryService {
           runningServices: 0,
           totalActiveServices: 0,
           failedServices: 0,
+          totalMemBytes: 0,
           webUp: false,
           apiUp: false,
         },

@@ -4,7 +4,7 @@ import { z } from "zod";
 export const previewStatusSchema = z.enum(["running", "starting", "degraded", "stopped"]);
 export type PreviewStatus = z.infer<typeof previewStatusSchema>;
 
-export const badgeFormatSchema = z.enum(["status", "slug", "services"]);
+export const badgeFormatSchema = z.enum(["status", "slug", "services", "memory"]);
 export type BadgeFormat = z.infer<typeof badgeFormatSchema>;
 
 export const refreshIntervalSchema = z.enum(["5", "10", "15", "30", "60"]);
@@ -38,6 +38,7 @@ export const previewSummarySchema = z.object({
   runningServices: z.number(),
   totalActiveServices: z.number(),
   failedServices: z.number(),
+  totalMemBytes: z.number().default(0),
   webUp: z.boolean(),
   apiUp: z.boolean(),
 });
@@ -97,6 +98,7 @@ export const devPreviewsSettings = defineSettings({
     composerPillShowWhenStopped: z.boolean().default(true),
     showHeaderButton: z.boolean().default(true),
     showSidebarFooter: z.boolean().default(true),
+    showMemoryUsage: z.boolean().default(true),
 
     // Stack & service controls
     enableStackControls: z.boolean().default(true),
@@ -259,6 +261,10 @@ export function getBadgeLabel(
       return `${preview.summary.runningServices}/${preview.summary.totalActiveServices}`;
     }
     return labels[preview.status];
+  }
+  if (format === "memory") {
+    const mem = formatBytesShort(preview.summary.totalMemBytes);
+    return mem || labels[preview.status];
   }
   return labels[preview.status];
 }

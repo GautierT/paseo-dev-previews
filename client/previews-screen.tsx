@@ -9,6 +9,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  formatBytesShort,
   formatDurationShort,
   serviceLogsRpc,
   type PreviewItem,
@@ -84,6 +85,10 @@ export function PreviewsOverviewScreen({
   const activePreviews = useMemo(
     () => previews.filter((p) => p.status !== "stopped"),
     [previews],
+  );
+  const totalRamBytes = useMemo(
+    () => activePreviews.reduce((sum, p) => sum + (p.summary.totalMemBytes || 0), 0),
+    [activePreviews],
   );
   const displayed = filter === "active" ? activePreviews : previews;
 
@@ -373,6 +378,13 @@ export function PreviewsOverviewScreen({
             {t("screen.filterAll", { count: previews.length })}
           </Text>
         </Pressable>
+        {settings.showMemoryUsage && totalRamBytes > 0 ? (
+          <View style={styles.chip}>
+            <Text style={styles.meta}>
+              {t("screen.totalRam", { ram: formatBytesShort(totalRamBytes) })}
+            </Text>
+          </View>
+        ) : null}
       </View>
 
       {snapshot?.routerConfigured && !snapshot.routerOk && snapshot.routerError ? (
@@ -423,6 +435,9 @@ export function PreviewsOverviewScreen({
                       item.branch,
                       item.portOffset !== null
                         ? t("popover.offsetMeta", { offset: String(item.portOffset) })
+                        : null,
+                      settings.showMemoryUsage && item.summary.totalMemBytes > 0
+                        ? formatBytesShort(item.summary.totalMemBytes)
                         : null,
                       sourceLabel(item.source),
                     ]
@@ -604,6 +619,9 @@ export function PreviewsOverviewScreen({
                             {[
                               svc.namespace,
                               svc.ageMs > 0 ? formatDurationShort(svc.ageMs) : null,
+                              settings.showMemoryUsage && svc.memBytes > 0
+                                ? formatBytesShort(svc.memBytes)
+                                : null,
                               svc.restarts > 0 ? `${svc.restarts}×` : null,
                               isOptional ? "optional" : null,
                             ]

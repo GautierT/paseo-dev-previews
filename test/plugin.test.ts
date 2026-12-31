@@ -20,7 +20,9 @@ import {
   computeStackStatus,
   discoverLocalStack,
   fetchFromRouter,
+  parsePsTreeOutput,
   PreviewDiscoveryService,
+  sumProcessTreeRssBytes,
 } from "../server/discovery";
 import {
   fetchServiceLogs,
@@ -75,6 +77,7 @@ describe("shared contracts & helpers", () => {
         runningServices: 6,
         totalActiveServices: 6,
         failedServices: 0,
+        totalMemBytes: Math.round(1.9 * 1024 * 1024 * 1024),
         webUp: true,
         apiUp: true,
       },
@@ -88,6 +91,7 @@ describe("shared contracts & helpers", () => {
     assert.equal(getBadgeLabel(sample, "status", labels), "Preview");
     assert.equal(getBadgeLabel(sample, "slug", labels), "feat-preview-card…");
     assert.equal(getBadgeLabel(sample, "services", labels), "6/6");
+    assert.equal(getBadgeLabel(sample, "memory", labels), "1.9 GB");
     assert.equal(statusToBadgeTone("running"), "success");
     assert.equal(statusToBadgeTone("starting"), "warning");
     assert.equal(statusToBadgeTone("degraded"), "danger");
@@ -199,6 +203,18 @@ describe("preview discovery (router + local fallback + coalescing)", () => {
     assert.equal(res.previews[0]?.primaryUrl, "https://main.example.dev");
   });
 
+  it("sums real descendant process-tree RSS cleanly", () => {
+    const tree = parsePsTreeOutput([
+      "  100   1  8000",
+      "  101 100 500000",
+      "  102 101  20000",
+      "  200   1  10000",
+    ].join("\n"));
+    const bytes = sumProcessTreeRssBytes(100, tree, 1024);
+    assert.equal(bytes, (8000 + 500000 + 20000) * 1024);
+    assert.equal(sumProcessTreeRssBytes(999, tree, 4096), 4096);
+  });
+
   it("discovers local .dev/stack.json and process-compose services in fallback mode", async () => {
     const settings = devPreviewsSettings.schema.parse({});
     const preview = await discoverLocalStack("/srv/wt-feat", settings, {
@@ -215,6 +231,8 @@ describe("preview discovery (router + local fallback + coalescing)", () => {
         });
       },
       probeTcp: async () => true,
+      readProcessTreeRss: async () =>
+        parsePsTreeOutput("  500 1 8192\n  501 500 262144\n"),
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
@@ -226,6 +244,7 @@ describe("preview discovery (router + local fallback + coalescing)", () => {
                 is_ready: "Ready",
                 has_ready_probe: true,
                 is_running: true,
+                pid: 500,
                 restarts: 0,
                 age: 60_000_000_000,
                 mem: 1024,
@@ -242,6 +261,8 @@ describe("preview discovery (router + local fallback + coalescing)", () => {
     assert.equal(preview.links.length, 2);
     assert.equal(preview.services.length, 1);
     assert.equal(preview.summary.runningServices, 1);
+    assert.equal(preview.services[0]?.memBytes, (8192 + 262144) * 1024);
+    assert.equal(preview.summary.totalMemBytes, (8192 + 262144) * 1024);
   });
 
   it("coalesces concurrent snapshot requests into a single router call", async () => {

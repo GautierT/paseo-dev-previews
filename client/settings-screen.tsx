@@ -323,6 +323,7 @@ export function DevPreviewsSettingsScreen({ theme, layout }: PluginSurfaceProps)
               { value: "status", label: t("settings.badgeFormatStatus") },
               { value: "slug", label: t("settings.badgeFormatSlug") },
               { value: "services", label: t("settings.badgeFormatServices") },
+              { value: "memory", label: t("settings.badgeFormatMemory") },
             ]}
             disabled={settings.saving || !values.showWorkspaceBadge}
             onValueChange={(badgeFormat) =>
@@ -354,6 +355,15 @@ export function DevPreviewsSettingsScreen({ theme, layout }: PluginSurfaceProps)
             disabled={settings.saving}
             onValueChange={(showSidebarFooter) =>
               void saveField("surfaces", { showSidebarFooter }, t("settings.surfaceSaved"))
+            }
+          />
+          <SettingsSwitch
+            label={t("settings.showMemoryLabel")}
+            hint={t("settings.showMemoryHint")}
+            value={values.showMemoryUsage}
+            disabled={settings.saving}
+            onValueChange={(showMemoryUsage) =>
+              void saveField("surfaces", { showMemoryUsage }, t("settings.surfaceSaved"))
             }
           />
         </SettingsCard>

@@ -1,0 +1,16 @@
+{
+  "id": "dev-previews",
+  "name": "Dev Previews",
+  "description": "Live preview URLs, service health, and stack controls for Git worktrees across mobile, web, and desktop",
+  "icon": "assets/icon.png",
+  "media": [],
+  "translations": {
+    "fr": {
+      "name": "Dev Previews",
+      "description": "URLs de preview live, santé des services et pilotage des stacks worktree sur mobile, web et desktop"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.23.0"
+  }
+}

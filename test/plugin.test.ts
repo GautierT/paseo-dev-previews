@@ -20,6 +20,7 @@ import {
   computeStackStatus,
   discoverLocalStack,
   fetchFromRouter,
+  groupLinkedAgentsByPath,
   parsePsTreeOutput,
   PreviewDiscoveryService,
   sumProcessTreeRssBytes,
@@ -263,6 +264,53 @@ describe("preview discovery (router + local fallback + coalescing)", () => {
     assert.equal(preview.summary.runningServices, 1);
     assert.equal(preview.services[0]?.memBytes, (8192 + 262144) * 1024);
     assert.equal(preview.summary.totalMemBytes, (8192 + 262144) * 1024);
+  });
+
+  it("groups and sorts linked Paseo conversations per worktree path", () => {
+    const grouped = groupLinkedAgentsByPath(
+      [
+        { id: "wks_1", name: "Main chat", directory: "/srv/repo" },
+        { id: "wks_2", name: "Feature", directory: "/srv/wt-feat" },
+      ],
+      [
+        {
+          id: "ag_old",
+          workspaceId: "wks_1",
+          cwd: "/srv/repo",
+          title: "Older idle chat",
+          status: "idle",
+          updatedAt: "2027-01-01T10:00:00.000Z",
+          sortTimestamp: Date.parse("2027-01-01T10:00:00.000Z"),
+        },
+        {
+          id: "ag_run",
+          workspaceId: "wks_1",
+          cwd: "/srv/repo",
+          title: "Active chat",
+          status: "running",
+          updatedAt: "2027-01-01T09:00:00.000Z",
+          sortTimestamp: Date.parse("2027-01-01T09:00:00.000Z"),
+        },
+        {
+          id: "ag_cwd",
+          workspaceId: null,
+          cwd: "/srv/wt-feat",
+          title: "",
+          status: "idle",
+          updatedAt: "2027-01-01T12:00:00.000Z",
+          sortTimestamp: Date.parse("2027-01-01T12:00:00.000Z"),
+        },
+      ],
+    );
+
+    const repoAgents = grouped.get("/srv/repo") ?? [];
+    assert.equal(repoAgents.length, 2);
+    assert.equal(repoAgents[0]?.id, "ag_run");
+    assert.equal(repoAgents[1]?.id, "ag_old");
+
+    const featAgents = grouped.get("/srv/wt-feat") ?? [];
+    assert.equal(featAgents.length, 1);
+    assert.equal(featAgents[0]?.title, "wt-feat");
   });
 
   it("coalesces concurrent snapshot requests into a single router call", async () => {

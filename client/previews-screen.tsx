@@ -276,6 +276,24 @@ export function PreviewsOverviewScreen({
       linkChipPrimary: {
         borderColor: theme.colors.accent,
       },
+      convChip: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        maxWidth: "100%" as const,
+      },
+      convLabel: {
+        color: theme.colors.foreground,
+        fontSize: theme.fontSize?.sm ?? 13,
+        fontWeight: "500" as const,
+        flexShrink: 1,
+      },
       serviceRow: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
@@ -492,12 +510,55 @@ export function PreviewsOverviewScreen({
                 </View>
               ) : null}
 
+              {item.agents && item.agents.length > 0 && navigation?.openAgent ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={styles.meta}>{t("screen.conversationsLabel")}</Text>
+                  <View style={styles.linksWrap}>
+                    {item.agents.map((agent) => {
+                      const agentDot =
+                        agent.status === "running"
+                          ? theme.colors.statusSuccess
+                          : agent.status === "error"
+                            ? theme.colors.statusDanger
+                            : agent.status === "initializing"
+                              ? theme.colors.statusWarning
+                              : theme.colors.foregroundMuted;
+                      return (
+                        <Pressable
+                          key={agent.id}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${t("screen.openConversation")}: ${agent.title}`}
+                          onPress={() =>
+                            navigation.openAgent({
+                              agentId: agent.id,
+                              serverId: host.id,
+                              ...(navigation.supportsFocusHost ? { focusHost: true } : {}),
+                            })
+                          }
+                          style={styles.convChip}
+                        >
+                          <View style={[styles.dot, { backgroundColor: agentDot }]} />
+                          <Icon name="MessageSquare" size={13} color={theme.colors.foregroundMuted} />
+                          <Text style={styles.convLabel} numberOfLines={1}>
+                            {agent.title}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+
               <View style={styles.actionsRow}>
                 {matchedWsId && navigation?.openWorkspace ? (
                   <Pressable
                     accessibilityRole="button"
                     onPress={() =>
-                      navigation.openWorkspace({ workspaceId: matchedWsId, serverId: host.id })
+                      navigation.openWorkspace({
+                        workspaceId: matchedWsId,
+                        serverId: host.id,
+                        ...(navigation.supportsFocusHost ? { focusHost: true } : {}),
+                      })
                     }
                     style={styles.btn}
                   >

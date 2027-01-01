@@ -44,6 +44,15 @@ export const previewSummarySchema = z.object({
 });
 export type PreviewSummary = z.infer<typeof previewSummarySchema>;
 
+export const previewLinkedAgentSchema = z.object({
+  id: z.string(),
+  workspaceId: z.string().nullable(),
+  title: z.string(),
+  status: z.string(),
+  updatedAt: z.string().nullable(),
+});
+export type PreviewLinkedAgent = z.infer<typeof previewLinkedAgentSchema>;
+
 export const previewItemSchema = z.object({
   id: z.string(),
   slug: z.string(),
@@ -64,6 +73,7 @@ export const previewItemSchema = z.object({
   canStop: z.boolean(),
   workspaceId: z.string().nullable().optional(),
   workspaceName: z.string().nullable().optional(),
+  agents: z.array(previewLinkedAgentSchema).default([]),
 });
 export type PreviewItem = z.infer<typeof previewItemSchema>;
 

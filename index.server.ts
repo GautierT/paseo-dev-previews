@@ -13,7 +13,11 @@ import {
   runServiceAction,
   runStackAction,
 } from "./server/controller";
-import { fetchFromRouter, PreviewDiscoveryService } from "./server/discovery";
+import {
+  fetchFromRouter,
+  PreviewDiscoveryService,
+  writeHubLinksIndex,
+} from "./server/discovery";
 
 export default async function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(devPreviewsSettings);
@@ -25,14 +29,67 @@ export default async function contribute(server: PluginServerContext) {
     currentSettings = initialState.values;
   }
 
+  let lastHubWriteAt = 0;
+  let hubWriteInflight: Promise<void> | null = null;
+  let stopping = false;
+
+  const persistHubLinks = (snapshot: Awaited<ReturnType<PreviewDiscoveryService["getSnapshot"]>>, force = false) => {
+    if (stopping) return;
+    const now = Date.now();
+    if (!force && now - lastHubWriteAt < 5000) return;
+    if (hubWriteInflight) return;
+    lastHubWriteAt = now;
+    hubWriteInflight = writeHubLinksIndex(server.dataDir, server.host.id, snapshot)
+      .catch((err: unknown) => {
+        console.error("[dev-previews] Failed to update hub-links.json:", err);
+      })
+      .finally(() => {
+        hubWriteInflight = null;
+      });
+  };
+
+  const refreshHubLinksFromDaemon = (force = false) => {
+    if (stopping) return;
+    discovery.invalidate();
+    void discovery
+      .getSnapshot(server.paseo, currentSettings, false)
+      .then((snap) => persistHubLinks(snap, force))
+      .catch(() => {});
+  };
+
+  refreshHubLinksFromDaemon(true);
+
+  const stopHooks = [
+    server.addHook("agent.create.after", async () => {
+      refreshHubLinksFromDaemon(true);
+    }),
+    server.addHook("agent.turn.after", async () => {
+      refreshHubLinksFromDaemon(false);
+    }),
+    server.addHook("agent.close.after", async () => {
+      refreshHubLinksFromDaemon(true);
+    }),
+    server.addHook("agent.archive.after", async () => {
+      refreshHubLinksFromDaemon(true);
+    }),
+    server.addHook("workspace.create.after", async () => {
+      refreshHubLinksFromDaemon(true);
+    }),
+    server.addHook("workspace.archive.after", async () => {
+      refreshHubLinksFromDaemon(true);
+    }),
+  ];
+
   const stopSettingsSub = settingsHandle.subscribe((next) => {
     if (next.status !== "ready") return;
     currentSettings = next.values;
-    discovery.invalidate();
+    refreshHubLinksFromDaemon(true);
   });
 
   server.handle(listPreviewsRpc, async ({ forceFresh }, ctx) => {
-    return discovery.getSnapshot(ctx.paseo, currentSettings, Boolean(forceFresh));
+    const snap = await discovery.getSnapshot(ctx.paseo, currentSettings, Boolean(forceFresh));
+    persistHubLinks(snap, Boolean(forceFresh));
+    return snap;
   });
 
   server.handle(testRouterRpc, async ({ routerUrl }) => {
@@ -95,6 +152,8 @@ export default async function contribute(server: PluginServerContext) {
   console.log("[dev-previews] Server ready.");
 
   return () => {
+    stopping = true;
+    for (const stop of stopHooks) stop();
     stopSettingsSub();
     discovery.invalidate();
     console.log("[dev-previews] Server stopped.");

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, chmod, readFile, rename, writeFile } from "node:fs/promises";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -12,6 +13,7 @@ import {
   type DevPreviewsSettingsValues,
   type PreviewItem,
   type PreviewLink,
+  type PreviewLinkedAgent,
   type PreviewService,
   type PreviewsSnapshot,
   type PreviewStatus,
@@ -433,6 +435,7 @@ function normalizeRouterPreview(raw: RawRouterPreview): PreviewItem | null {
     },
     canStart: true,
     canStop: status !== "stopped" || supervisorUp,
+    agents: [],
   };
 }
 
@@ -655,6 +658,7 @@ export async function discoverLocalStack(
     },
     canStart: true,
     canStop: computed.status !== "stopped" || services !== null,
+    agents: [],
   };
 }
 
@@ -693,17 +697,47 @@ async function hasControllableConfig(
   return false;
 }
 
+interface RawAgentRecord {
+  id: string;
+  workspaceId: string | null;
+  cwd: string;
+  title: string;
+  status: string;
+  updatedAt: string | null;
+  sortTimestamp: number;
+}
+
+function expandHomeDir(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/")) return path.join(os.homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+function agentStatusRank(status: string): number {
+  switch (status) {
+    case "running":
+      return 0;
+    case "initializing":
+      return 1;
+    case "idle":
+      return 2;
+    case "error":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
 async function listPaseoWorkspaces(paseo: PaseoServerApi): Promise<WorkspaceRecord[]> {
   try {
     const result = await paseo.workspaces.list();
     const list = Array.isArray(result?.entries) ? result.entries : [];
-    const seen = new Set<string>();
     const out: WorkspaceRecord[] = [];
     for (const ws of list) {
       const rawDir = ws.workspaceDirectory ?? ws.projectRootPath ?? "";
-      const dir = typeof rawDir === "string" ? normalizeDirPath(rawDir) : "";
-      if (!dir || seen.has(dir)) continue;
-      seen.add(dir);
+      const dir = typeof rawDir === "string" ? normalizeDirPath(expandHomeDir(rawDir)) : "";
+      if (!dir) continue;
       out.push({
         id: ws.id,
         name: ws.title || ws.name || path.basename(dir),
@@ -714,6 +748,133 @@ async function listPaseoWorkspaces(paseo: PaseoServerApi): Promise<WorkspaceReco
   } catch {
     return [];
   }
+}
+
+async function listPaseoAgents(paseo: PaseoServerApi): Promise<RawAgentRecord[]> {
+  try {
+    const result = await paseo.agents.list();
+    const entries = Array.isArray(result?.entries) ? result.entries : [];
+    const out: RawAgentRecord[] = [];
+    for (const entry of entries) {
+      const agent = entry?.agent;
+      if (!agent || !agent.id) continue;
+      if (agent.background || agent.internal || agent.archivedAt) continue;
+      const rawCwd = typeof agent.cwd === "string" ? agent.cwd : "";
+      const cwd = rawCwd ? normalizeDirPath(expandHomeDir(rawCwd)) : "";
+      const tsStr = agent.lastUserMessageAt ?? agent.updatedAt ?? agent.createdAt ?? null;
+      const parsedTs = tsStr ? Date.parse(tsStr) : 0;
+      out.push({
+        id: agent.id,
+        workspaceId: typeof agent.workspaceId === "string" ? agent.workspaceId : null,
+        cwd,
+        title: (agent.title ?? "").trim(),
+        status: String(agent.status ?? "idle"),
+        updatedAt: typeof agent.updatedAt === "string" ? agent.updatedAt : tsStr,
+        sortTimestamp: Number.isFinite(parsedTs) ? parsedTs : 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function groupLinkedAgentsByPath(
+  workspaces: WorkspaceRecord[],
+  agents: RawAgentRecord[],
+  maxPerPath = 5,
+): Map<string, PreviewLinkedAgent[]> {
+  const dirByWorkspaceId = new Map<string, string>();
+  const nameByWorkspaceId = new Map<string, string>();
+  for (const ws of workspaces) {
+    dirByWorkspaceId.set(ws.id, ws.directory);
+    nameByWorkspaceId.set(ws.id, ws.name);
+  }
+
+  const bucket = new Map<string, RawAgentRecord[]>();
+  for (const agent of agents) {
+    const targetDir =
+      (agent.workspaceId ? dirByWorkspaceId.get(agent.workspaceId) : undefined) ?? agent.cwd;
+    if (!targetDir) continue;
+    const normalized = normalizeDirPath(targetDir);
+    let list = bucket.get(normalized);
+    if (!list) {
+      list = [];
+      bucket.set(normalized, list);
+    }
+    list.push(agent);
+  }
+
+  const result = new Map<string, PreviewLinkedAgent[]>();
+  for (const [dir, list] of bucket.entries()) {
+    list.sort((a, b) => {
+      const rankDiff = agentStatusRank(a.status) - agentStatusRank(b.status);
+      if (rankDiff !== 0) return rankDiff;
+      return b.sortTimestamp - a.sortTimestamp;
+    });
+    const seen = new Set<string>();
+    const linked: PreviewLinkedAgent[] = [];
+    for (const a of list) {
+      if (seen.has(a.id)) continue;
+      seen.add(a.id);
+      const fallbackTitle =
+        (a.workspaceId ? nameByWorkspaceId.get(a.workspaceId) : undefined) ||
+        path.basename(dir) ||
+        a.id.slice(0, 8);
+      linked.push({
+        id: a.id,
+        workspaceId: a.workspaceId,
+        title: a.title || fallbackTitle,
+        status: a.status,
+        updatedAt: a.updatedAt,
+      });
+      if (linked.length >= maxPerPath) break;
+    }
+    result.set(dir, linked);
+  }
+  return result;
+}
+
+export async function writeHubLinksIndex(
+  dataDir: string,
+  serverId: string,
+  snapshot: PreviewsSnapshot,
+): Promise<void> {
+  const byPath: Record<
+    string,
+    {
+      workspaceId: string | null;
+      workspaceName: string | null;
+      agents: PreviewLinkedAgent[];
+    }
+  > = {};
+
+  for (const item of snapshot.previews) {
+    const dir = normalizeDirPath(item.path);
+    if (!dir) continue;
+    if (!item.workspaceId && item.agents.length === 0) continue;
+    byPath[dir] = {
+      workspaceId: item.workspaceId ?? null,
+      workspaceName: item.workspaceName ?? null,
+      agents: item.agents,
+    };
+  }
+
+  const payload = JSON.stringify(
+    {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      serverId,
+      byPath,
+    },
+    null,
+    2,
+  );
+  const target = path.join(dataDir, "hub-links.json");
+  const tmp = path.join(dataDir, `.hub-links.${process.pid}.${Date.now()}.tmp`);
+  await writeFile(tmp, `${payload}\n`, { mode: 0o600 });
+  await chmod(tmp, 0o600).catch(() => {});
+  await rename(tmp, target);
 }
 
 export class PreviewDiscoveryService {
@@ -772,7 +933,7 @@ export class PreviewDiscoveryService {
     const routerUrl = settings.routerUrl.trim();
     const routerConfigured = routerUrl.length > 0;
 
-    const [routerRes, workspaces] = await Promise.all([
+    const [routerRes, allWorkspaces, allAgents] = await Promise.all([
       routerConfigured
         ? fetchFromRouter(routerUrl, forceFresh, fetchImpl)
         : Promise.resolve({
@@ -783,7 +944,22 @@ export class PreviewDiscoveryService {
             error: null as string | null,
           }),
       listPaseoWorkspaces(paseo),
+      listPaseoAgents(paseo),
     ]);
+
+    const seenDirs = new Set<string>();
+    const workspaces: WorkspaceRecord[] = [];
+    for (const ws of allWorkspaces) {
+      if (seenDirs.has(ws.directory)) continue;
+      seenDirs.add(ws.directory);
+      workspaces.push(ws);
+    }
+
+    const agentsByPath = groupLinkedAgentsByPath(allWorkspaces, allAgents);
+    const wsById = new Map<string, WorkspaceRecord>();
+    for (const ws of allWorkspaces) {
+      wsById.set(ws.id, ws);
+    }
 
     const byPath = new Map<string, PreviewItem>();
     for (const item of routerRes.previews) {
@@ -878,11 +1054,17 @@ export class PreviewDiscoveryService {
         canStop: false,
         workspaceId: check.ws.id,
         workspaceName: check.ws.name,
+        agents: [],
       });
     }
 
     for (const item of byPath.values()) {
-      const matched = wsByDir.get(normalizeDirPath(item.path));
+      const normalizedItemPath = normalizeDirPath(item.path);
+      const linkedAgents = agentsByPath.get(normalizedItemPath) ?? [];
+      item.agents = linkedAgents;
+      const topAgentWs =
+        linkedAgents[0]?.workspaceId ? wsById.get(linkedAgents[0].workspaceId) : undefined;
+      const matched = topAgentWs ?? wsByDir.get(normalizedItemPath);
       if (matched) {
         item.workspaceId = matched.id;
         item.workspaceName = matched.name;
